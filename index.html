@@ -2125,6 +2125,11 @@ function unitOf(col) {
 }
 function usesRightAxis(col) { return RIGHT_AXIS_UNITS.test(unitOf(col)); }
 
+// Hover readout for a series' value. Energy series carry a reading per 15-minute interval
+// and show the meter's own resolution (a watt-hour, so three decimals of a kWh); the axis
+// ticks round far more coarsely and would otherwise make 0.650 and 0.681 both read 0.7.
+function hoverValueFormat(col) { return usesRightAxis(col) ? '%{y:.3f}' : '%{y}'; }
+
 // ── Chart rendering ──────────────────────────────────────────────────────
 let chartRendered = false;
 
@@ -2199,7 +2204,7 @@ function renderChart() {
       // every row to the number it is there to show. No <extra></extra>: that
       // suppresses the series name too, which would leave a column of
       // unlabelled figures.
-      hovertemplate: '%{y}',
+      hovertemplate: hoverValueFormat(col),
       ...(onRight ? { yaxis: 'y2' } : {}),
     });
 
@@ -2250,7 +2255,7 @@ function renderChart() {
           type: 'scattergl', mode: 'lines',
           line: { color: seriesColor(col, i), width: 1.5, dash: 'dot' },
           connectgaps: false,
-          hovertemplate: '%{y}',
+          hovertemplate: hoverValueFormat(col),
           ...(useRight && usesRightAxis(col) ? { yaxis: 'y2' } : {}),
         });
       });
