@@ -3356,10 +3356,41 @@ function crossCorrAtLags(outdoor, indoor, maxLag) {
 // window either side of each reading is that idle level: cooling pulls the
 // probe below it, heating pushes it above, and the percentile ignores the
 // excursions themselves as long as the system is not running most of the time.
+//
+// Heating needs one more step. A furnace firing sends the probe up by tens of
+// degrees inside a single reading, and the duct then takes hours to settle
+// back; over a twelve-hour window those readings are a large share of the
+// samples, drag the "idle" percentile up toward the burner temperature, and
+// make every ordinary reading look like cooling. So each ignition (a jump of
+// HVAC_IGNITE_RISE between consecutive readings) opens an excursion that runs
+// until HVAC_TAIL_HOURS after the probe last read burner-level, and those
+// readings are left out of the idle reference and can never count as cooling.
+// A warm tail is also not the burner running, so heating needs a larger margin
+// above idle than the cooling dip does.
 const HVAC_BASELINE_HOURS = 6;    // half-width of the idle-reference window
 const HVAC_BASELINE_Q     = 0.85; // percentile within it taken as "idle"
-const HVAC_ON_THRESHOLD   = 5;    // °F from idle before calling the system on
+const HVAC_ON_THRESHOLD   = 5;    // °F below idle before calling cooling on
+const HVAC_HEAT_THRESHOLD = 12;   // °F above idle before calling heating on
+const HVAC_IGNITE_RISE    = 12;   // °F jump between consecutive readings that marks a burner ignition
+const HVAC_FIRE_RISE      = 15;   // °F above the pre-ignition level that counts as burner-level
+const HVAC_TAIL_HOURS     = 3;    // how long after the last burner-level reading the duct is still settling
 const HVAC_GAP_MINUTES    = 30;   // shorter lulls are one cycling period
+
+// Which readings (ts ascending, in ms) fall inside a heating excursion: 1 or 0 for each.
+function hvacExcursionMask(ts, v) {
+  const n = ts.length, mask = new Uint8Array(n);
+  for (let i = 1; i < n;) {
+    if (v[i] - v[i - 1] >= HVAC_IGNITE_RISE && ts[i] - ts[i - 1] <= 600000) {
+      const pre = Array.prototype.slice.call(v, Math.max(0, i - 3), i).sort((a, b) => a - b);
+      const preLevel = pre[pre.length >> 1];
+      let last = i, j = i;
+      while (j < n && ts[j] <= ts[last] + HVAC_TAIL_HOURS * 3600000) { if (v[j] >= preLevel + HVAC_FIRE_RISE) last = j; j++; }
+      for (let k = i; k < j; k++) mask[k] = 1;
+      i = j;
+    } else i++;
+  }
+  return mask;
+}
 
 // Rows carrying a probe reading, oldest first.
 function hvacSamples(filtered, col) {
@@ -3375,14 +3406,17 @@ function hvacSamples(filtered, col) {
 // Idle level at each sample: a high percentile of a window centred on it.
 // Walks a sorted window rather than re-sorting per sample so a season of
 // 5-minute readings stays cheap.
-function hvacBaseline(samples) {
+function hvacBaseline(samples, mask) {
   const half = HVAC_BASELINE_HOURS * 3600 * 1000;
   const out = new Array(samples.length);
   let lo = 0, hi = 0;
   for (let i = 0; i < samples.length; i++) {
     while (lo < samples.length && samples[lo].ts < samples[i].ts - half) lo++;
     while (hi < samples.length && samples[hi].ts <= samples[i].ts + half) hi++;
-    const win = samples.slice(lo, hi).map(s => s.v).sort((a, b) => a - b);
+    let win = [];
+    for (let k = lo; k < hi; k++) if (!mask || !mask[k]) win.push(samples[k].v);
+    if (!win.length) win = samples.slice(lo, hi).map(s => s.v);      // all of it is heating: nothing better to go on
+    win.sort((a, b) => a - b);
     out[i] = win[Math.min(win.length - 1, Math.floor(win.length * HVAC_BASELINE_Q))];
   }
   return out;
@@ -3395,10 +3429,11 @@ function detectHvacModes(filtered, col) {
   const samples = hvacSamples(filtered, col);
   if (samples.length < 12) return null;          // too little to calibrate
 
-  const base = hvacBaseline(samples);
+  const mask = hvacExcursionMask(samples.map(s => s.ts), samples.map(s => s.v));
+  const base = hvacBaseline(samples, mask);
   const modes = samples.map((s, i) =>
-      base[i] - s.v > HVAC_ON_THRESHOLD ? 'cool'
-    : s.v - base[i] > HVAC_ON_THRESHOLD ? 'heat'
+      !mask[i] && base[i] - s.v > HVAC_ON_THRESHOLD ? 'cool'      // a settling duct after the burner is never cooling
+    : s.v - base[i] > HVAC_HEAT_THRESHOLD ? 'heat'
     : 'passive');
 
   for (const mode of ['cool', 'heat']) {
@@ -3483,18 +3518,18 @@ const AC_EST_MODEL = {
   // Rows: kW over idle; columns: how much the load moves across three intervals (a compressor
   // plateaus, a washer or dryer jumps about).
   rngEdges:   [0.5, 1.0, 2.0],
-  kwLlr2d:    [[-2.227, 0.456, -0.053, -1.496], [-1.99, 0.942, -0.727, -0.712], [-0.752, 0.862, -0.593, -1.005], [-0.663, 0.955, -0.119, -1.005], [-0.611, 2.112, -0.779, -0.869], [-0.209, 2.184, -0.573, -0.297], [-1.409, 1.998, 0.483, -0.869], [-0.77, 1.103, 0.069, -1.005], [1.895, 1.603, 0.049, -0.869], [2.853, 2.291, 0.996, -1.005], [2.16, -2.193, 0.627, -1.005], [2.687, 1.612, -1.979, -1.231], [1.99, 1.494, 0.263, -1.415], [0.0, -0.526, -1.124, -0.526], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+  kwLlr2d:    [[-2.316, 0.526, -0.045, -1.495], [-1.983, 0.904, -0.709, -1.005], [-0.829, 0.842, -0.218, -1.005], [-0.713, 0.913, -0.101, -1.005], [-0.4, 2.227, -0.391, -0.869], [-0.082, 2.296, -0.178, -0.297], [-1.393, 2.03, 0.488, -0.869], [-0.694, 1.169, 0.088, -1.005], [1.96, 1.746, 0.563, -0.869], [2.886, 2.364, 0.989, -1.005], [2.179, -2.193, 0.999, -1.124], [2.705, 1.63, -2.07, -1.327], [2.008, 1.512, 0.922, -1.415], [0.0, -0.526, -1.124, -0.526], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
   dryerKw:    3.2,       // this far over idle is a dryer's heating element (A/C alone tops out near 2.9 kW)
   dryerZone:  3,         // ...and the load within this many intervals either side says nothing about the compressor: only temperatures decide there
   clampLlr:   5,
   // A duct-probe reading is a measurement and decides; the meter only nudges.
-  trunkWeight: 12, meterWeightWithTrunk: 0.3, trunkDropF: 5, trunkIdleHalfH: 6, trunkIdleQ: 0.85,
+  trunkWeight: 12, meterWeightWithTrunk: 0.3,   // the probe's own thresholds are the HVAC_* ones above
   outEdges:   [40, 50, 60, 70, 80, 90],                                                            // outdoor °F
-  outLlr:     [-3.257, -5.231, -0.78, -0.654, 1.14, 2.936, 0.0],
+  outLlr:     [-4.325, -3.416, -0.69, -0.536, 1.317, 3.287, 0.0],
   outWeight:  0.7,
   slopeEdges: [-0.6, -0.35, -0.15, -0.05, 0.05, 0.15, 0.3],                                                // basement °F/hour
   slopeLlr:   [3.0, 2.473, 0.465, -1.139, -3.0, -3.0, -3.0, -3.0],       // dampers stuck open: a strong, fast drop
-  slopePostLlr: [0.0, 3.0, 2.28, 0.869, -0.839, -2.241, -1.463, -0.883],  // after the repair: weaker, fitted on probe-labelled intervals
+  slopePostLlr: [0.0, 3.0, 2.139, 0.577, -0.846, -2.114, -1.194, -1.312],  // after the repair: weaker, fitted on probe-labelled intervals
   slopeWeight: 0.8,
   slopeWeightPost: 2.0,  // the repaired basement is a weaker, noisier witness but a flat or rising trend reliably rules the A/C out
   coldGateF:  48,        // no compressor runs below this outdoor temperature (none seen in the probe data)
@@ -3579,6 +3614,7 @@ function acEstimate(cfg) {
   const out = outCol ? w.cols.get(outCol) : null, bas = basCol ? w.cols.get(basCol) : null, trk = trkCol ? w.cols.get(trkCol) : null;
   // weather rows that carry a probe reading, for the probe's own idle level
   const trkRows = []; if (trk) for (let k = 0; k < w.n; k++) if (trk[k] === trk[k]) trkRows.push(k);
+  const trkExc = trkRows.length ? hvacExcursionMask(trkRows.map(k => w.ts[k]), trkRows.map(k => trk[k])) : null;
   let tlo = 0, thi = 0;
   const inSeason = t => { if (!coolRanges.length) return true; const d = toLocalDate(new Date(t)); return coolRanges.some(([f, to]) => d >= f && (to === SEASON_PRESENT || d <= to)); };
   const fixMs = cfg.dampersFixed ? new Date(cfg.dampersFixed + 'T00:00:00').getTime() : -Infinity;
@@ -3627,8 +3663,10 @@ function acEstimate(cfg) {
     let so = 0, no = 0;
     if (out) for (let k = wlo; k < whi; k++) { const v = out[k]; if (v === v) { so += v; no++; } }
     if (no && !dz[i]) l += M.outWeight * M.outLlr[acBin(M.outEdges, so / no)];
-    if (no && so / no < M.coldGateF) l = -12;
-    if (!inSeason(t)) l = -12;     // outside every Cooling Active period (Configuration): the A/C can't be the cause
+    let gated = false;     // conditions in which the compressor can't be the cause, whatever the probe seems to say
+    if (no && so / no < M.coldGateF) gated = true;
+    if (!inSeason(t)) gated = true;     // outside every Cooling Active period (Configuration)
+    if (gated) l = -12;
     llrM[i] = l;
     llrF[i] = l;
 
@@ -3638,15 +3676,16 @@ function acEstimate(cfg) {
       if (thi < tlo) thi = tlo;
       while (thi < trkRows.length && w.ts[trkRows[thi]] < t + STEP) thi++;
       if (thi - tlo >= 2) {
-        const half = M.trunkIdleHalfH * 3600000;
+        const half = HVAC_BASELINE_HOURS * 3600000;
         let a = tlo, b = thi;
         while (a > 0 && w.ts[trkRows[a - 1]] >= t - half) a--;
         while (b < trkRows.length && w.ts[trkRows[b]] <= t + half) b++;
-        const ref = []; for (let k = a; k < b; k++) ref.push(trk[trkRows[k]]);
+        let ref = []; for (let k = a; k < b; k++) if (!trkExc[k]) ref.push(trk[trkRows[k]]);   // heating excursions say nothing about idle
+        if (!ref.length) for (let k = a; k < b; k++) ref.push(trk[trkRows[k]]);
         ref.sort((x, y) => x - y);
-        const base = ref[Math.min(ref.length - 1, Math.floor(ref.length * M.trunkIdleQ))];
-        let cold = 0; for (let k = tlo; k < thi; k++) if (base - trk[trkRows[k]] > M.trunkDropF) cold++;
-        llrF[i] = M.trunkWeight * (cold / (thi - tlo) - 0.5) + M.meterWeightWithTrunk * l;
+        const base = ref[Math.min(ref.length - 1, Math.floor(ref.length * HVAC_BASELINE_Q))];
+        let cold = 0; for (let k = tlo; k < thi; k++) if (!trkExc[k] && base - trk[trkRows[k]] > HVAC_ON_THRESHOLD) cold++;
+        llrF[i] = gated ? -12 : M.trunkWeight * (cold / (thi - tlo) - 0.5) + M.meterWeightWithTrunk * l;
         slopeUsed[i] = 0; trunkUsed[i] = 1;
         continue;
       }
