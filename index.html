@@ -42,6 +42,27 @@
   }
   header h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.3px; }
   header span { color: var(--muted); font-size: 12px; margin-left: auto; }
+  #loc-select {
+    background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 8px; font-size: 13px; max-width: 220px; margin-left: 6px;
+  }
+  #loc-setup-btn { padding: 4px 7px; }
+  .loc-modal { width: min(620px, 94vw); max-height: 90vh; }
+  .loc-body { display: flex; flex-direction: column; gap: 10px; padding: 2px 16px 12px; overflow-y: auto; }
+  .loc-row {
+    display: grid; grid-template-columns: 1fr 1.6fr auto; gap: 8px; align-items: end;
+    padding: 8px; border: 1px solid var(--border); border-radius: 8px;
+  }
+  .loc-row.active { border-color: var(--accent); }
+  .loc-row label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  .loc-row input {
+    background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; min-width: 0;
+  }
+  .loc-row .loc-note { grid-column: 1 / -1; font-size: 11px; color: var(--muted); }
+  .loc-row .loc-note a { color: var(--accent); }
+  .loc-row .loc-note.err { color: #f87171; }
+  .loc-foot { display: flex; gap: 8px; padding: 10px 16px 14px; border-top: 1px solid var(--border); }
 
   /* ── Toolbar rows ─────────────────────────────────────────── */
   .toolbar {
@@ -648,6 +669,8 @@
     <circle cx="12" cy="12" r="4"/>
   </svg>
   <h1>wxViewer</h1>
+  <select id="loc-select" aria-label="Location" title="Switch location"></select>
+  <button class="btn secondary icon-btn" id="loc-setup-btn" aria-haspopup="dialog" title="Set up locations" aria-label="Set up locations">&#9881;</button>
   <span id="data-range-label"></span>
 </header>
 
@@ -910,6 +933,23 @@
   </div>
 </div>
 
+<div class="load-backdrop" id="loc-backdrop">
+  <div class="load-modal loc-modal" role="dialog" aria-modal="true" aria-labelledby="loc-title">
+    <div class="load-head">
+      <h3 id="loc-title">Locations</h3>
+      <button class="load-close" id="loc-close" aria-label="Close">&times;</button>
+    </div>
+    <div class="loc-body">
+      <p class="awn-intro">Each location is a separate weather station with its own data folders, colours, ignore periods, thermal settings and A/C settings. The name appears in the picker beside the app name. The dashboard link is the address (or just the ID) of the station's page on ambientweather.net; it's kept so you can jump to it. Ambient Weather API keys are shared by all locations.</p>
+      <div id="loc-list"></div>
+    </div>
+    <div class="loc-foot">
+      <button class="btn" id="loc-add">Add location</button>
+      <button class="btn secondary" id="loc-done">Done</button>
+    </div>
+  </div>
+</div>
+
 <div class="load-backdrop" id="awn-backdrop">
   <div class="load-modal awn-modal" role="dialog" aria-modal="true" aria-labelledby="awn-title">
     <div class="load-head">
@@ -1001,6 +1041,112 @@
 </div>
 
 <script>
+// ── Locations ───────────────────────────────────────────────────────────
+// More than one weather station can be viewed, one at a time. Everything that
+// describes one station — remembered folders, colours, ignore periods, sensor
+// roles, seasons, A/C settings, chosen API station — is stored under a key
+// carrying the location's id, so switching locations is just changing which
+// keys are read. The first location keeps the original, unsuffixed keys, so
+// anyone who used the app before locations existed finds everything intact.
+// Switching reloads the page: a clean slate beats resetting dozens of caches.
+const LOC_REGISTRY_KEY = 'wxviewer-locations';
+const LOC_DEFAULT_ID   = 'default';
+
+function locRegistryLoad() {
+  let r = null;
+  try { r = JSON.parse(localStorage.getItem(LOC_REGISTRY_KEY)); } catch { /* none saved */ }
+  if (!r || !Array.isArray(r.list) || !r.list.length)
+    r = { active: LOC_DEFAULT_ID, list: [{ id: LOC_DEFAULT_ID, name: 'Home', dashboard: '' }] };
+  if (!r.list.some(l => l.id === r.active)) r.active = r.list[0].id;
+  return r;
+}
+function locRegistrySave() {
+  try { localStorage.setItem(LOC_REGISTRY_KEY, JSON.stringify(locRegistry)); } catch { /* storage unavailable */ }
+}
+let locRegistry = locRegistryLoad();
+const LOC_ID = locRegistry.active;
+const locKey = base => LOC_ID === LOC_DEFAULT_ID ? base : `${base}@${LOC_ID}`;
+const locKeyFor = (base, id) => id === LOC_DEFAULT_ID ? base : `${base}@${id}`;
+// Every per-location localStorage key, so deleting a location can clear them.
+const LOC_BASE_KEYS = ['wxviewer-series-colors', 'wxviewer-ignore-periods', 'wxviewer-thermal-sensors',
+  'weather_season_config', 'wxviewer-ac-estimate', 'wxviewer-awn-device'];
+
+// A dashboard address like https://ambientweather.net/dashboard/<id>, or the bare id.
+function locDashboardId(text) {
+  const m = String(text || '').trim().match(/([0-9a-f]{32})/i);
+  return m ? m[1].toLowerCase() : '';
+}
+const locDashboardUrl = id => id ? `https://ambientweather.net/dashboard/${id}` : '';
+
+(function initLocationUI() {
+  const $l = id => document.getElementById(id);
+  const sel = $l('loc-select'), backdrop = $l('loc-backdrop'), list = $l('loc-list');
+  const active = locRegistry.list.find(l => l.id === LOC_ID);
+  document.title = locRegistry.list.length > 1 ? `wxViewer — ${active.name}` : 'wxViewer';
+
+  function renderPicker() {
+    sel.innerHTML = '';
+    for (const l of locRegistry.list) sel.add(new Option(l.name || 'Unnamed', l.id, false, l.id === LOC_ID));
+    sel.hidden = locRegistry.list.length < 2;
+  }
+  sel.onchange = () => { locRegistry.active = sel.value; locRegistrySave(); location.reload(); };
+
+  function renderList() {
+    list.innerHTML = '';
+    for (const l of locRegistry.list) {
+      const row = document.createElement('div');
+      row.className = 'loc-row' + (l.id === LOC_ID ? ' active' : '');
+      const dash = locDashboardUrl(l.dashboard);
+      row.innerHTML = `
+        <label>Friendly name <input class="loc-name" maxlength="40" placeholder="e.g. Home"></label>
+        <label>Dashboard link or ID <input class="loc-dash" spellcheck="false" placeholder="https://ambientweather.net/dashboard/…"></label>
+        <button class="btn secondary loc-del" title="Remove this location">Remove</button>
+        <div class="loc-note"></div>`;
+      row.querySelector('.loc-name').value = l.name;
+      row.querySelector('.loc-dash').value = l.dashboard || '';
+      const note = row.querySelector('.loc-note');
+      const refresh = () => {
+        const d = locDashboardUrl(l.dashboard);
+        note.className = 'loc-note' + (l.dashboard && !d ? ' err' : '');
+        note.innerHTML = (l.id === LOC_ID ? 'Currently showing. ' : '')
+          + (l.dashboard && !d ? 'That does not look like a dashboard ID (32 hex characters).'
+             : d ? `<a href="${d}" target="_blank" rel="noopener">Open dashboard</a>` : '');
+      };
+      refresh();
+      row.querySelector('.loc-name').oninput = e => {
+        l.name = e.target.value.trim(); locRegistrySave(); renderPicker();
+      };
+      row.querySelector('.loc-dash').oninput = e => {
+        const id = locDashboardId(e.target.value);
+        l.dashboard = id || e.target.value.trim(); locRegistrySave(); refresh();
+      };
+      const del = row.querySelector('.loc-del');
+      del.disabled = locRegistry.list.length < 2 || l.id === LOC_ID;
+      del.title = l.id === LOC_ID ? 'Switch to another location first' : 'Remove this location';
+      del.onclick = () => {
+        if (!confirm(`Remove “${l.name}”? Its saved colours and settings in this browser are cleared. Its data files are not touched.`)) return;
+        for (const b of LOC_BASE_KEYS) { try { localStorage.removeItem(locKeyFor(b, l.id)); } catch {} }
+        locRegistry.list = locRegistry.list.filter(x => x.id !== l.id);
+        locRegistrySave(); renderPicker(); renderList();
+      };
+      list.appendChild(row);
+    }
+  }
+
+  const open  = () => { renderList(); backdrop.classList.add('visible'); };
+  const close = () => { backdrop.classList.remove('visible'); renderPicker(); };
+  $l('loc-setup-btn').onclick = open;
+  $l('loc-close').onclick = $l('loc-done').onclick = close;
+  backdrop.addEventListener('mousedown', e => { if (e.target === backdrop) close(); });
+  $l('loc-add').onclick = () => {
+    const n = locRegistry.list.length + 1;
+    locRegistry.list.push({ id: 'loc' + Date.now().toString(36), name: `Location ${n}`, dashboard: '' });
+    locRegistrySave(); renderPicker(); renderList();
+    const names = list.querySelectorAll('.loc-name'); names[names.length - 1].select();
+  };
+  renderPicker();
+})();
+
 // ── Chart chrome ────────────────────────────────────────────────────────
 // Every plot sits on the same dark surface with the same grid and text
 // colours. These are the only places those values are written down.
@@ -1075,7 +1221,7 @@ function ensurePalette(n) {
 // person's station, so it lives in this browser rather than in the app.
 // With nothing set, every series takes the palette entry at its own index —
 // and because the palette grows to fit, no two series can collide.
-const COLOR_STORAGE_KEY = 'wxviewer-series-colors';
+const COLOR_STORAGE_KEY = locKey('wxviewer-series-colors');
 let seriesColors = {};
 
 function loadSeriesColors() {
@@ -1115,7 +1261,7 @@ const BATTERY_RE = /batter/i;
 // The stored strings are exactly what the datetime-local inputs produce, so
 // they round-trip into the editor unchanged and are read as local wall-clock
 // time — the same clock the chart's axis is drawn in.
-const IGNORE_STORAGE_KEY = 'wxviewer-ignore-periods';
+const IGNORE_STORAGE_KEY = locKey('wxviewer-ignore-periods');
 
 let ignorePeriods = {};   // raw, as edited and persisted
 let ignoreRules   = [];   // [col, {beforeMs, afterMs}] — parsed, for hot loops
@@ -2457,7 +2603,7 @@ function updateStatsBar(filtered) {
 // person's station, so the choice lives in this browser. Until someone
 // chooses, roles are guessed from the column names, which keeps the panel
 // working out of the box without naming anyone's sensors in the source.
-const THERMAL_SENSORS_KEY = 'wxviewer-thermal-sensors';
+const THERMAL_SENSORS_KEY = locKey('wxviewer-thermal-sensors');
 
 function loadThermalSensors() {
   try {
@@ -2594,7 +2740,7 @@ function renderSensorConfig() {
 }
 
 // ── Heating / cooling seasons ───────────────────────────────────────────
-const SEASON_KEY = 'weather_season_config';
+const SEASON_KEY = locKey('weather_season_config');
 
 // A period's end can be this instead of a date: it is still going on, so it runs to the latest data.
 const SEASON_PRESENT = 'present';
@@ -3032,8 +3178,8 @@ function parseGreenButton(text) {
 // One remembered folder per source, so the station's CSVs and the utility's
 // exports can live in different places.
 const DIR_HANDLE_DB = 'wxviewer-dir-handle';
-const DIR_WEATHER   = 'dirHandle';        // original key; kept so existing users keep their folder
-const DIR_ENERGY    = 'greenButtonDir';
+const DIR_WEATHER   = locKey('dirHandle');        // original key; kept so existing users keep their folder
+const DIR_ENERGY    = locKey('greenButtonDir');
 
 async function getStoredDirHandle(key = DIR_WEATHER) {
   return new Promise(resolve => {
@@ -3511,7 +3657,7 @@ function hvacRuns(detected) {
 // was already sure about. Each is a log-likelihood ratio (log P(obs|on)/P(obs|off));
 // bin i holds values from edge i-1 up to edge i, with a bin below the first
 // edge and one above the last.
-const AC_EST_KEY   = 'wxviewer-ac-estimate';
+const AC_EST_KEY   = locKey('wxviewer-ac-estimate');
 const AC_EST_COL   = 'A/C probability (est.)';
 const AC_EST_MODEL = {
   kwEdges:    [0.15, 0.3, 0.45, 0.6, 0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5, 4.5],   // kW above idle
@@ -4326,7 +4472,7 @@ function fmtDate(d) {
 const AWN_BASE       = 'https://rt.ambientweather.net/v1';
 const AWN_KEYS_FILE  = '.awn_keys';
 const AWN_LS_KEYS    = 'wxviewer-awn-keys';       // { api, app }
-const AWN_LS_DEVICE  = 'wxviewer-awn-device';     // chosen MAC
+const AWN_LS_DEVICE  = locKey('wxviewer-awn-device');     // chosen MAC
 const AWN_LS_MAP     = 'wxviewer-awn-map';        // { MAC12: { column: [field, decimals] } }
 const AWN_FILE_RE    = /^AWN-([0-9A-F]{12})-(\d{8})-(\d{8})\.csv$/;
 const AWN_OVERLAP_MS = 22 * 3600 * 1000;          // re-read readings we already have, to learn column names from; inside one 288-record batch (24 h)

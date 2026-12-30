@@ -78,6 +78,21 @@ Weather and meter data load independently and join on time, in either order.
 
 ---
 
+## Multiple locations
+
+If you have more than one station, click the **⚙** beside the app name to open **Locations**.
+Give each station a friendly name and (optionally) paste its ambientweather.net dashboard link
+or ID; **Add location** adds another. With two or more, a picker beside the app name switches
+between them (the page reloads).
+
+Each location keeps its own remembered Weather and Green Button folders, series colours, ignore
+periods, thermal sensor roles, heating/cooling seasons, A/C settings and API station. Ambient
+Weather API keys are shared. The first location keeps the original storage keys, so existing
+settings carry over as "Home". To set up a new location, switch to it, then **Load Data** and
+pick that station's own folder.
+
+---
+
 ## Running locally
 
 If you want to use folder loading on a local copy, serve the directory with the included Python server:
