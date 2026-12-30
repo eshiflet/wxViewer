@@ -4584,7 +4584,7 @@ function awnLearnMapping(table, recs) {
 
   const groups = new Map();                       // name -> { kind -> column }
   for (const col of table.cols.keys()) {
-    if (AWN_FIXED[col]) continue;
+    if (AWN_FIXED[col]) continue;       // standard names; a remote sensor sharing one is tried as a fallback below
     for (const m of AWN_GROUP_METRICS) {
       const hit = m.re.exec(col);
       if (hit) { (groups.get(hit[1]) || groups.set(hit[1], {}).get(hit[1]))[m.kind] = { col, m }; break; }
@@ -4605,15 +4605,24 @@ function awnLearnMapping(table, recs) {
   const map = new Map(), unvalidated = [];
   let exact = 0, count = 0;
   for (const col of table.cols.keys()) {
-    let field = null, dec = 0;
-    if (AWN_FIXED[col]) [field, dec] = AWN_FIXED[col];
-    else for (const m of AWN_GROUP_METRICS) {
+    // Candidates in order of trust: the standard field for this name, then the remote
+    // sensor of that name. A station with no integrated outdoor array can name a remote
+    // sensor "Outdoor", so "Outdoor Temperature (°F)" is sensor 1's reading there, not
+    // the (absent) integrated tempf.
+    const cands = [];
+    if (AWN_FIXED[col]) cands.push(AWN_FIXED[col]);
+    for (const m of AWN_GROUP_METRICS) {
       const hit = m.re.exec(col);
-      if (hit) { if (suffixOf.has(hit[1])) { field = awnField(m.kind, suffixOf.get(hit[1])); dec = m.dec; } break; }
+      if (hit) { if (suffixOf.has(hit[1])) cands.push([awnField(m.kind, suffixOf.get(hit[1])), m.dec]); break; }
     }
-    if (!field) { unvalidated.push(col); continue; }
-    const r = agree(col, field, dec);
-    if (r.tot >= 12 && r.ok >= 0.9) { map.set(col, { field, dec }); exact += r.exact; count++; }
+    // Of the candidates that agree with the API, take the one the API actually reports most
+    // (a field a station stopped sending can still match on a few old readings).
+    let best = null;
+    for (const [field, dec] of cands) {
+      const r = agree(col, field, dec);
+      if (r.tot >= 12 && r.ok >= 0.9 && (!best || r.tot > best.r.tot)) best = { field, dec, r };
+    }
+    if (best) { map.set(col, { field: best.field, dec: best.dec }); exact += best.r.exact; count++; }
     else unvalidated.push(col);
   }
   return { map, overlap: at.length, unvalidated, ambiguous, exactRate: count ? exact / count : 0 };
