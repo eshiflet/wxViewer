@@ -953,7 +953,7 @@
 <div class="load-backdrop" id="awn-backdrop">
   <div class="load-modal awn-modal" role="dialog" aria-modal="true" aria-labelledby="awn-title">
     <div class="load-head">
-      <h3 id="awn-title">AWN API update</h3>
+      <h3 id="awn-title">AWN API update<span id="awn-loc-name"></span></h3>
       <button class="load-close" id="awn-close" aria-label="Close">&times;</button>
     </div>
     <div class="awn-body">
@@ -4885,15 +4885,38 @@ async function awnUpdate() {
     awn.devices = devices;
     const sel = $a('awn-device');
     const table = weatherTable && weatherTable.n ? weatherTable : null;
-    // prefer the station whose files are loaded, then the one chosen before
+    // Which station belongs to THIS location: the one whose files are loaded in its
+    // folder (appending another station's readings to them would corrupt the data),
+    // else the one chosen for this location before, else the account's only station.
+    // With several stations and no answer yet, ask rather than guess.
+    const locName = (locRegistry.list.find(l => l.id === LOC_ID) || {}).name || 'this location';
     const loadedMac = await awnLoadedMac12();
     const remembered = localStorage.getItem(AWN_LS_DEVICE);
-    awn.device = devices.find(d => d.macAddress.replace(/:/g, '').toUpperCase() === loadedMac)
-              || devices.find(d => d.macAddress === remembered) || devices[0];
+    const m12 = d => d.macAddress.replace(/:/g, '').toUpperCase();
+    awn.device = devices.find(d => m12(d) === loadedMac)
+              || devices.find(d => d.macAddress === remembered)
+              || (devices.length === 1 ? devices[0] : null);
     sel.innerHTML = '';
+    if (!awn.device) sel.add(new Option('Choose a station…', '', true, true));
     for (const d of devices) sel.add(new Option(`${(d.info && d.info.name) || 'Weather station'} (${d.macAddress})`, d.macAddress, false, d === awn.device));
     $a('awn-device-row').hidden = devices.length < 2;
-    sel.onchange = () => { awn.device = devices.find(d => d.macAddress === sel.value); try { localStorage.setItem(AWN_LS_DEVICE, sel.value); } catch {} };
+    sel.onchange = () => {
+      const chosen = devices.find(d => d.macAddress === sel.value);
+      if (!chosen) return;
+      if (loadedMac && m12(chosen) !== loadedMac) {
+        awnLog(`The data loaded for ${locName} is from a different station (${loadedMac}), so readings from this one can't be added to it.`, 'err');
+        sel.value = (devices.find(d => m12(d) === loadedMac) || chosen).macAddress;
+        return;
+      }
+      try { localStorage.setItem(AWN_LS_DEVICE, chosen.macAddress); } catch {}
+      awnBusy(false); awnUpdate();
+    };
+    if (!awn.device) {
+      awnLog(`Which station is ${locName}? Pick one above; it is remembered for this location.`, 'warn');
+      return;
+    }
+    try { localStorage.setItem(AWN_LS_DEVICE, awn.device.macAddress); } catch {}
+    awnLog(`Updating ${locName}: ${(awn.device.info && awn.device.info.name) || 'Weather station'} (${awn.device.macAddress})`);
 
     const mac = awn.device.macAddress, mac12 = mac.replace(/:/g, '').toUpperCase();
     const last = table ? table.ts[table.n - 1] : null;
